@@ -7,10 +7,18 @@ __pycache__/
 .venv/
 .vscode/
 
-# Data (verhindert den Upload gigantischer Rohdaten)
+# Globale Dateiendungen (Defense in Depth für falsch abgelegte Daten)
 *.csv
 *.tsv
 *.rds
 *.bam
 *.fastq
-data/raw/
+
+# Quarto Build-Artefakte
+*_files/
+*.html
+
+# Inoriert Inhalte der data Folder
+data/*/*
+# erlaube .gitkeep Dateien (für den Erhalt der Ordnerstruktur)
+!data/*/.gitkeep
