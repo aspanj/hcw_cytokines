@@ -1,0 +1,16 @@
+# IDE & Environment
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+__pycache__/
+.venv/
+.vscode/
+
+# Data (verhindert den Upload gigantischer Rohdaten)
+*.csv
+*.tsv
+*.rds
+*.bam
+*.fastq
+data/raw/
