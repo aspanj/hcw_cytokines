@@ -1,33 +1,379 @@
 ---
-title: "Hello World: Cytokine Analysis Setup"
-format: html
-editor: source
+title: "HCW Cytokine Analysis"
+subtitle: "HEK293 rAAV mRNA Seq"
+author: "Jan Aspan" 
+format:
+  html:
+    embed-resources: true
+toc: true
+date: last-modified
+date-format: "DD. MMMM YYYY"
 ---
 
-## Projekt-Setup
-
-Das ist der Textbereich des Notebooks. Hier dokumentieren wir den analytischen Workflow. 
-Als ersten Schritt testen wir die R-Engine in Positron mit einem einfachen Daten-Snippet.
+## Project Setup
 
 ```{r}
-#| label: setup-test
+#| message: false
 #| warning: false
 
-# Ein einfacher Vektor zur Demonstration
-cytokine_values <- c(12.5, 45.2, 8.9, 112.1, 34.7)
-
-# Statistische Kernmetriken berechnen
-summary(cytokine_values)
+library(tidyverse)
+library(DESeq2)
+library(ggplot2)
+library(ashr)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+library(DT)
+library(plotly)
 ```
 
 
-```{r}
-#| label: plot-test
-#| fig-width: 6
-#| fig-height: 4
+```{r global_variables}
+METADATA_PATH   <- "data/probennamen.tsv"
+COUNTS_DIR      <- "data/raw/"
+PROCESSED_DIR   <- "data/processed"
+DDS_CACHE_PATH  <- "data/processed/dds_object.rds"
+TARGET_CYTOKINES <- c("CXCL10", "CXCL12", "CXCL16", "IFNA1", "IFNB1", "IFNG", "IL1B", "IL6", "CXCL8", "LIF", "TNF")
 
-boxplot(cytokine_values, 
-        main = "Expression Testverteilung", 
-        ylab = "Konzentration (pg/ml)", 
-        col = "lightblue")
+
+SEED <- 123
+set.seed(SEED)
+
+COLOR_HP  <- "#1F77B4"
+COLOR_LP  <- "#FF7F0E"
+```
+
+```{r metadata}
+metadata <- read_tsv(METADATA_PATH, show_col_types = FALSE) %>%
+  mutate(
+    Line = str_extract(sample_title, "^[A-Z]+"), # + once or more
+    Condition = case_when(
+      Line == "P" ~ "High_Producer",
+      Line == "I" ~ "Intermediate_Producer",
+      Line == "C" ~ "Low_Producer",
+    ),
+    Timepoint_Hours = case_when(
+      str_extract(sample_title, "[0-9]+$") == "1"  ~  0,
+      str_extract(sample_title, "[0-9]+$") == "5"  ~  4,
+      str_extract(sample_title, "[0-9]+$") == "9"  ~ 24,
+      str_extract(sample_title, "[0-9]+$") == "13" ~ 48,
+      str_extract(sample_title, "[0-9]+$") == "17" ~ 72,
+    ),
+    Treatment = str_extract(
+      str_extract(sample_title, "(?<=_)[0-9]+[A-Z]+(?=_)"), # isolates after _ and before _
+      "[A-Z]+" # isolates only alphabetical from previous
+    )
+  ) %>%
+  mutate(
+    Group            = factor(paste(Condition, Treatment, Timepoint_Hours, sep = "_")),
+    Timepoint_Factor = factor(Timepoint_Hours)
+  ) %>%
+  column_to_rownames("run_accession")
+
+cat(
+  "Metadata imported successfully.\n",
+  "  Total samples:", nrow(metadata), "\n"
+)
+```
+
+```{r counts}
+files <- list.files(COUNTS_DIR, pattern = "ReadsPerGene.out.tab$", full.names = TRUE)
+if (length(files) == 0) stop(paste("No count files found in:", COUNTS_DIR))
+cat("Found", length(files), "count files.\n")
+
+counts <- map(files, function(file) {
+  run_id <- str_extract(basename(file), "SRR[0-9]+")
+  read.table(file, skip = 4)[, c(1, 3)] %>%
+  set_names(c("GeneID", run_id))
+  }) %>%
+  purrr::reduce(left_join, by = "GeneID") %>%
+  column_to_rownames("GeneID")
+
+cat("Count matrix dimensions:", nrow(counts), "genes x", ncol(counts), "samples\n")
+```
+
+```{r synchronise-samples}
+common_samples <- intersect(rownames(metadata), colnames(counts))
+
+cat(
+  "  Samples in metadata:", nrow(metadata), "\n",
+  "  Samples in counts:  ", ncol(counts),   "\n",
+  "  Common samples:     ", length(common_samples), "\n"
+)
+
+if (length(common_samples) == 0) stop("No common samples between metadata and count matrix!")
+
+metadata <- metadata[common_samples, ] # only lines of common_samples
+counts   <- counts[, common_samples] # only columns of common_samples
+stopifnot(all(colnames(counts) == rownames(metadata))) # check if all available and in order
+cat("Data successfully synchronised.\n")
+```
+
+```{r deseq2}
+# Don't create a new DeseqDataSet each run
+if (file.exists(DDS_CACHE_PATH)) {
+  cat("Loading cached DESeq2 object...\n")
+  dds <- readRDS(DDS_CACHE_PATH)
+} else {
+  cat("Creating new DESeq2 object...\n")
+
+  dds <- DESeqDataSetFromMatrix(countData = counts, 
+                                colData = metadata, 
+                                design = ~ Group)
+
+  # --- Pre-Filtering ---
+  # Use the smallest group size in the design rather than a hardcoded value,
+  # per the DESeq2 vignette's pre-filtering recommendation
+  smallest_group_size <- min(table(metadata$Group))
+  keep <- rowSums(counts(dds) >= 10) >= smallest_group_size
+  dds <- dds[keep, ]
+  cat("Genes retained for DESeq2 modeling:", nrow(dds), "\n")
+
+  set.seed(SEED)
+  dds <- DESeq(dds)
+  plotDispEsts(dds)
+  
+  saveRDS(dds, DDS_CACHE_PATH)
+  cat("DESeq2 object cached.\n")
+}
+```
+
+```{r pca_qc}
+vsd <- vst(dds, blind = FALSE)
+
+# --- 2. PCA Plot ---
+pcaData <- plotPCA(vsd, intgroup = c("Condition", "Timepoint_Hours"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+ggplot(pcaData, aes(PC1, PC2, color=Condition, shape=factor(Timepoint_Hours))) +
+  geom_point(size=3) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  theme_minimal() +
+  labs(title = "PCA: HEK293 Transfection Timecourse")
+```
+
+```{r Annotation}
+cat("Annotating Ensembl IDs with Gene Symbols...\n")
+
+# 1. Cleaning up the IDs (safety step)
+# Some alignment pipelines append version numbers (e.g. ENSG00000136244.11).
+# mapIds requires clean IDs without the dot and trailing numbers.
+clean_ensembl_ids <- gsub("\\..*", "", rownames(dds))
+
+# 2. Perform mapping and store directly in dds rowData
+rowData(dds)$symbol <- mapIds(org.Hs.eg.db,
+                              keys = clean_ensembl_ids,
+                              column = "SYMBOL",
+                              keytype = "ENSEMBL",
+                              multiVals = "first")
+
+# check for paralogous / duplicated annotations
+n_dupes <- sum(duplicated(na.omit(rowData(dds)$symbol)))
+cat("Number of duplicate mapped symbols:", n_dupes, "\n")
+
+# 3. Verify mapping success
+mapped_genes <- sum(!is.na(rowData(dds)$symbol))
+total_genes <- nrow(dds)
+mapping_rate <- round((mapped_genes / total_genes) * 100, 1)
+
+cat(sprintf("Successfully mapped %d out of %d genes (%s%%).\n", 
+            mapped_genes, total_genes, mapping_rate))
+```
+
+```{r cytokine_count_check}
+# Check whether target cytokines are present in the filtered dataset
+found_cytokines <- TARGET_CYTOKINES[TARGET_CYTOKINES %in% rowData(dds)$symbol]
+missing_cytokines <- setdiff(TARGET_CYTOKINES, rowData(dds)$symbol)
+
+cat("Cytokines found in dataset:", length(found_cytokines), "of", length(TARGET_CYTOKINES), "\n\n")
+
+if(length(missing_cytokines) > 0) {
+  cat("WARNING: The following cytokines are not in the dataset (or were removed during pre-filtering):\n", 
+      paste(missing_cytokines, collapse=", "), "\n\n")
+}
+
+# 3. Extract raw counts (summed across all samples) for the found cytokines
+if(length(found_cytokines) > 0) {
+  
+  # Determine row indices of the found cytokines
+  idx <- match(found_cytokines, rowData(dds)$symbol)
+  
+  # Create overview dataframe
+  cyto_check_df <- data.frame(
+    Symbol = found_cytokines,
+    Ensembl_ID = rownames(dds)[idx],
+    Total_Reads_All_Samples = rowSums(counts(dds)[idx, , drop = FALSE])
+  )
+  
+  # Sort descending by reads to show the most highly expressed genes first
+  cyto_check_df <- cyto_check_df[order(-cyto_check_df$Total_Reads_All_Samples), ]
+  
+  # remove rownames for clean console output
+  rownames(cyto_check_df) <- NULL 
+  print(cyto_check_df)
+}
+```
+
+
+
+```{r check_raw_counts}
+#| eval: false
+
+# Manual count check
+raw_counts_check <- counts(dds, normalized = FALSE)
+clean_ids <- gsub("\\..*", "", rownames(dds))
+target_ensembl <- names(which(mapIds(org.Hs.eg.db, keys = TARGET_CYTOKINES,
+                                      column = "ENSEMBL", keytype = "SYMBOL",
+                                      multiVals = "first") %in% clean_ids))
+
+# Check before filtering, directly on the counts object (not dds!):
+counts_all <- counts  # your raw count object from the counts chunk
+counts_all[rownames(counts_all) %in% mapIds(org.Hs.eg.db, TARGET_CYTOKINES,
+                                             "ENSEMBL", "SYMBOL"), ]
+```
+
+
+```{r show_contrasts}
+# Your timepoints based on the metadata
+timepoints <- c(0, 4, 24, 48, 72)
+
+# T = Transfected, M = Mock
+TREATMENT <- "T" 
+
+cat("Starting automated Shrinkage and Cytokine extraction...\n")
+
+# --- 2. Iterate over all timepoints ---
+all_results <- lapply(timepoints, function(tp) {
+  
+  # Dynamic construction of contrast names (e.g. High_Producer_Mock_24)
+  group_high <- paste("High_Producer", TREATMENT, tp, sep = "_")
+  group_low  <- paste("Low_Producer", TREATMENT, tp, sep = "_")
+  
+  contrast_tp <- c("Group", group_high, group_low)
+  
+  cat(sprintf(" -> Processing %sh (%s vs %s)...\n", tp, group_high, group_low))
+  res <- results(dds, contrast = contrast_tp, alpha = 0.05)
+  # Compute shrinkage (quiet=TRUE suppresses ashr console spam)
+  res_shrunk <- lfcShrink(dds, contrast = contrast_tp, res = res, type = "ashr", quiet = TRUE)
+  
+  # Convert to dataframe and pull symbols from rowData
+  res_df <- as.data.frame(res_shrunk)
+  res_df$symbol <- rowData(dds)$symbol
+  
+  # Filter for target cytokines (excluding NAs)
+  res_cyto <- res_df[res_df$symbol %in% TARGET_CYTOKINES & !is.na(res_df$symbol), ]
+  
+  # Add timepoint column for later plotting
+  if(nrow(res_cyto) > 0) {
+    res_cyto$Timepoint <- tp
+  }
+  
+  return(res_cyto)
+})
+
+# --- 3. Combine results ---
+# Binds the list of dataframes into one large dataframe
+cytokine_kinetics_df <- bind_rows(all_results)
+
+# Optional: row names (ENSG IDs) are renumbered after bind_rows.
+# If you want to keep the ENSG ID as a column, prefer this intermediate step inside the loop:
+# res_cyto$ensembl_id <- rownames(res_cyto)
+
+cat("\nExtraction complete. Final dataframe structure:\n")
+str(cytokine_kinetics_df)
+
+# Generate interactive table
+table_data <- cytokine_kinetics_df %>%
+  relocate(symbol, Timepoint, log2FoldChange)
+
+datatable(table_data, 
+          rownames = FALSE, # Suppresses the often distracting row numbers
+          filter = "top",   # Adds filter boxes above each column
+          caption = "Table 1: Cytokine Kinetics (Log2 Fold Changes Over Time)",
+          options = list(
+            pageLength = 50,   # Show 10 rows per page
+            scrollX = TRUE,    # Allow horizontal scrolling for many columns
+            autoWidth = TRUE
+          )) %>%
+  # Optional: color-code log2FoldChange by direction (down vs up)
+  formatStyle('log2FoldChange', 
+              color = styleInterval(0, c(COLOR_HP, COLOR_LP)))
+
+```
+
+```{r cytokine_kinetics_plot, message=FALSE, warning=FALSE}
+# --- 1. Data Preparation ---
+plot_data <- cytokine_kinetics_df %>%
+  mutate(
+    Significant = ifelse(!is.na(padj) & padj < 0.05, 
+                         "Significant", 
+                         "Not significant"),
+    Timepoint_Num = as.numeric(as.character(Timepoint)),
+    # Hardcode the Plotly marker symbols directly into a new column
+    Plotly_Symbol = ifelse(!is.na(padj) & padj < 0.05, "circle", "circle-open")
+  ) %>%
+  # Crucial: Sort data by time to ensure lines draw sequentially left-to-right
+  arrange(symbol, Timepoint_Num)
+
+# --- 2. Native Plotly Construction ---
+p <- plot_data %>%
+  # Grouping strictly by symbol forces Plotly to draw exactly ONE continuous line per gene
+  group_by(symbol) %>% 
+  plot_ly(
+    x = ~Timepoint_Num, 
+    y = ~log2FoldChange, 
+    color = ~symbol, 
+    type = 'scatter', 
+    mode = 'lines+markers',
+    line = list(width = 1.5),
+    
+    # Evaluate the marker shape point-by-point internally, preventing trace splits
+    marker = list(
+      symbol = ~Plotly_Symbol, 
+      size = 8, 
+      line = list(width = 1.5) # Border for open circles
+    ),
+    text = ~paste("<b>Gene:</b>", symbol,
+                  "<br><b>Time:</b>", Timepoint_Num, "h",
+                  "<br><b>LFC:</b>", round(log2FoldChange, 2),
+                  "<br><b>FDR:</b>", formatC(padj, format = "e", digits = 2)),
+    hoverinfo = 'text',
+    name = ~symbol # Ensures only the gene names appear in the primary legend
+  ) %>%
+  
+  # --- 3. Dummy Traces for a Clean Significance Legend ---
+  # These add the explanatory shapes to the legend without interfering with the data lines
+  add_trace(
+    x = c(NA), y = c(NA), type = 'scatter', mode = 'markers',
+    marker = list(symbol = 'circle', color = 'gray', size = 8),
+    name = 'Significant (FDR < 0.05)', 
+    inherit = FALSE, showlegend = TRUE
+  ) %>%
+  add_trace(
+    x = c(NA), y = c(NA), type = 'scatter', mode = 'markers',
+    marker = list(symbol = 'circle-open', color = 'gray', size = 8, line = list(width = 1.5)),
+    name = 'Not significant', 
+    inherit = FALSE, showlegend = TRUE
+  ) %>%
+
+  # --- 4. Layout and Baseline ---
+  layout(
+    title = list(text = "<b>Cytokine Kinetics: High vs. Low Producer</b>", x = 0.05),
+    xaxis = list(title = "Time post-transfection (hours)", tickvals = c(0, 4, 24, 48, 72)),
+    yaxis = list(title = "Log2 Fold Change (High / Low)"),
+    legend = list(title = list(text = '<b>Legend</b>')),
+    shapes = list(
+      list(type = "line", 
+           x0 = 0, x1 = 72, 
+           y0 = 0, y1 = 0, 
+           line = list(color = "darkgray", dash = "dash", width = 1.5),
+           layer = "below")
+    )
+  )
+
+p
+```
+
+```{r session_info}
+sessionInfo()
 ```
