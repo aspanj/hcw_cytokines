@@ -1,6 +1,6 @@
 ---
 title: "HCW Cytokine Analysis"
-subtitle: "HEK293 rAAV mRNA Seq"
+subtitle: "exploration of HEK293 (triple plasmid transfected(rAAV)) mRNA differential expressed cytokines"
 author: "Jan Aspan" 
 format:
   html:
