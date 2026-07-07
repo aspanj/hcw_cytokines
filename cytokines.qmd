@@ -24,6 +24,8 @@ library(AnnotationDbi)
 library(org.Hs.eg.db)
 library(DT)
 library(plotly)
+library(htmlwidgets)
+library(htmltools)
 ```
 
 
@@ -32,7 +34,7 @@ METADATA_PATH   <- "data/probennamen.tsv"
 COUNTS_DIR      <- "data/raw/"
 PROCESSED_DIR   <- "data/processed"
 DDS_CACHE_PATH  <- "data/processed/dds_object.rds"
-TARGET_CYTOKINES <- c("CXCL10", "CXCL12", "CXCL16", "IFNA1", "IFNB1", "IFNG", "IL1B", "IL6", "CXCL8", "LIF", "TNF")
+TARGET_CYTOKINES <- c("CXCL10", "CXCL12", "CXCL16", "IFNA1", "IFNA2", "IFNA4", "IFNA5", "IFNA6", "IFNA7", "IFNA8", "IFNA10", "IFNA13", "IFNA14", "IFNA16", "IFNA17", "IFNA21", "IFNB1", "IFNG", "IL1B", "IL6", "CXCL8", "LIF", "TNF", "CCL5")
 
 
 SEED <- 123
@@ -302,47 +304,44 @@ datatable(table_data,
 ```
 
 ```{r cytokine_kinetics_plot, message=FALSE, warning=FALSE}
-# --- 1. Data Preparation ---
+## # --- 1. Data Preparation ---
 plot_data <- cytokine_kinetics_df %>%
   mutate(
     Significant = ifelse(!is.na(padj) & padj < 0.05, 
                          "Significant", 
                          "Not significant"),
-    Timepoint_Num = as.numeric(as.character(Timepoint)),
-    # Hardcode the Plotly marker symbols directly into a new column
+    # Wir erstellen ein sauberes Label (z.B. "0h", "4h"), damit Plotly es sofort als Text erkennt
+    Timepoint_Label = factor(paste0(Timepoint, "h"), 
+                             levels = c("0h", "4h", "24h", "48h", "72h")),
     Plotly_Symbol = ifelse(!is.na(padj) & padj < 0.05, "circle", "circle-open")
   ) %>%
-  # Crucial: Sort data by time to ensure lines draw sequentially left-to-right
-  arrange(symbol, Timepoint_Num)
+  arrange(symbol, Timepoint)
 
 # --- 2. Native Plotly Construction ---
 p <- plot_data %>%
-  # Grouping strictly by symbol forces Plotly to draw exactly ONE continuous line per gene
   group_by(symbol) %>% 
   plot_ly(
-    x = ~Timepoint_Num, 
+    x = ~Timepoint_Label, # Nutzen der Text-Labels für die X-Achse
     y = ~log2FoldChange, 
     color = ~symbol, 
     type = 'scatter', 
     mode = 'lines+markers',
     line = list(width = 1.5),
     
-    # Evaluate the marker shape point-by-point internally, preventing trace splits
     marker = list(
       symbol = ~Plotly_Symbol, 
       size = 8, 
-      line = list(width = 1.5) # Border for open circles
+      line = list(width = 1.5)
     ),
     text = ~paste("<b>Gene:</b>", symbol,
-                  "<br><b>Time:</b>", Timepoint_Num, "h",
+                  "<br><b>Time:</b>", Timepoint, "h",
                   "<br><b>LFC:</b>", round(log2FoldChange, 2),
                   "<br><b>FDR:</b>", formatC(padj, format = "e", digits = 2)),
     hoverinfo = 'text',
-    name = ~symbol # Ensures only the gene names appear in the primary legend
+    name = ~symbol
   ) %>%
   
-  # --- 3. Dummy Traces for a Clean Significance Legend ---
-  # These add the explanatory shapes to the legend without interfering with the data lines
+  # --- 3. Dummy Traces for Legend ---
   add_trace(
     x = c(NA), y = c(NA), type = 'scatter', mode = 'markers',
     marker = list(symbol = 'circle', color = 'gray', size = 8),
@@ -356,23 +355,120 @@ p <- plot_data %>%
     inherit = FALSE, showlegend = TRUE
   ) %>%
 
-  # --- 4. Layout and Baseline ---
+  # --- 4. Layout and Axis Customization ---
   layout(
     title = list(text = "<b>Cytokine Kinetics: High vs. Low Producer</b>", x = 0.05),
-    xaxis = list(title = "Time post-transfection (hours)", tickvals = c(0, 4, 24, 48, 72)),
-    yaxis = list(title = "Log2 Fold Change (High / Low)"),
+    margin = list(t = 80), 
+    
+    # CRUCIAL FIX: type = 'category' erzwingt die kategoriale Achse
+    xaxis = list(
+      type = 'category', 
+      title = "Time post-transfection"
+    ), 
+    
+    yaxis = list(
+      title = "Log2 Fold Change (High / Low)",
+      zeroline = FALSE
+    ),
     legend = list(title = list(text = '<b>Legend</b>')),
+    
     shapes = list(
       list(type = "line", 
-           x0 = 0, x1 = 72, 
+           xref = "paper", x0 = 0, x1 = 1, 
            y0 = 0, y1 = 0, 
            line = list(color = "darkgray", dash = "dash", width = 1.5),
            layer = "below")
-    )
+    ),
+    # --- 3. Define the Global CSS for Scrolling ---
+scroll_css <- tags$head(
+  tags$style(HTML("
+    html, body {
+      overflow-y: auto !important;
+      height: auto !important;
+      min-height: 100% !important;
+      background-color: #ffffff;
+    }
+  "))
+)
   )
 
 p
 ```
+
+
+```{r}
+# --- 1. Data Preparation ---
+plot_data <- cytokine_kinetics_df %>%
+  mutate(
+    Significant = ifelse(!is.na(padj) & padj < 0.05, "Significant", "Not significant"),
+    Timepoint_Label = factor(paste0(Timepoint, "h"), levels = c("0h", "4h", "24h", "48h", "72h")),
+    Plotly_Symbol = ifelse(!is.na(padj) & padj < 0.05, "circle", "circle-open")
+  ) %>%
+  arrange(symbol, Timepoint)
+
+# --- 2. Native Plotly Construction ---
+p <- plot_data %>%
+  group_by(symbol) %>% 
+  plot_ly(
+    x = ~Timepoint_Label, y = ~log2FoldChange, color = ~symbol, 
+    type = 'scatter', mode = 'lines+markers', line = list(width = 1.5),
+    marker = list(symbol = ~Plotly_Symbol, size = 8, line = list(width = 1.5)),
+    text = ~paste("<b>Gene:</b>", symbol, "<br><b>Time:</b>", Timepoint, "h",
+                  "<br><b>LFC:</b>", round(log2FoldChange, 2),
+                  "<br><b>FDR:</b>", formatC(padj, format = "e", digits = 2)),
+    hoverinfo = 'text', name = ~symbol
+  ) %>%
+  add_trace(x = c(NA), y = c(NA), type = 'scatter', mode = 'markers',
+            marker = list(symbol = 'circle', color = 'gray', size = 8),
+            name = 'Significant (FDR < 0.05)', inherit = FALSE, showlegend = TRUE) %>%
+  add_trace(x = c(NA), y = c(NA), type = 'scatter', mode = 'markers',
+            marker = list(symbol = 'circle-open', color = 'gray', size = 8, line = list(width = 1.5)),
+            name = 'Not significant', inherit = FALSE, showlegend = TRUE) %>%
+  layout(
+    title = list(text = "<b>Cytokine Kinetics: High vs. Low Producer</b>", x = 0.05),
+    margin = list(t = 50, b = 40), 
+    xaxis = list(type = 'category', title = "Time post-transfection"), 
+    yaxis = list(title = "Log2 Fold Change (High / Low)", zeroline = FALSE),
+    legend = list(title = list(text = '<b>Legend</b>')),
+    shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = 0, y1 = 0, 
+                       line = list(color = "darkgray", dash = "dash", width = 1.5), layer = "below"))
+  )
+
+# --- 3. Define the Global CSS for Scrolling ---
+scroll_css <- tags$head(
+  tags$style(HTML("
+    html, body {
+      overflow-y: auto !important;
+      height: auto !important;
+      min-height: 100% !important;
+      background-color: #ffffff;
+    }
+  "))
+)
+
+# --- 4. Define the Explanation Box ---
+info_box <- tags$div(
+  style = "font-family: Arial, sans-serif; margin: 20px 40px 10px 40px; padding: 15px; background-color: #f8f9fa; border-left: 4px solid #007bc2; border-radius: 4px;",
+  tags$h4("Interpretation Guide", style = "margin-top: 0; color: #104f55; font-size: 14px;"),
+  tags$p(style = "margin-bottom: 8px; font-size: 12px; line-height: 1.4;",
+    tags$strong("Direction of Effect (Log2 Fold Change):"), 
+    " Trajectories moving ", tags$strong("above"), " the dashed baseline (positive values) indicate higher expression in the ", tags$strong("High Producer (HP)"), " clone. ",
+    "Trajectories moving ", tags$strong("below"), " the baseline (negative values) indicate higher expression in the ", tags$strong("Low Producer (LP)"), " clone."
+  ),
+  tags$p(style = "margin-top: 0; margin-bottom: 0; font-size: 12px; line-height: 1.4;",
+    tags$strong("Statistical Significance (Circle Style):"), 
+    " A ", tags$strong("filled circle"), " confirms a statistically significant change (FDR < 0.05) at that specific timepoint. An ", 
+    tags$strong("open circle"), " indicates that the variation does not meet the significance threshold and represents experimental noise."
+  )
+)
+
+# --- 5. Inject BOTH CSS and HTML into the Plotly Widget ---
+p <- p %>% prependContent(scroll_css, info_box)
+
+# --- 6. Save Standalone HTML Page ---
+saveWidget(p, file = "Cytokine_Kinetics_Stakeholder.html", selfcontained = TRUE)
+```
+
 
 ```{r session_info}
 sessionInfo()
